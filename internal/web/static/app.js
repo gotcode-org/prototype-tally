@@ -1476,7 +1476,6 @@
         });
         closeModal();
         await loadBoard(false);
-        await openEditor(created.id, "edit");
         handleAutoSyncFeedback(`Created task ${created.id}`, created);
       } catch (err) {
         document.getElementById("modal-error").innerHTML = `<div class="editor-error-banner">${escapeHTML(err.message)}</div>`;
