@@ -240,10 +240,20 @@ type timeLogDTO struct {
 	Synced     bool      `json:"synced"`
 }
 
+type autoSyncDTO struct {
+	Pushed    bool      `json:"pushed"`
+	Skipped   bool      `json:"skipped,omitempty"`
+	Error     string    `json:"error,omitempty"`
+	Logs      []string  `json:"logs,omitempty"`
+	Conflicts []taskDTO `json:"conflicts,omitempty"`
+}
+
 type taskDTO struct {
 	ID              string       `json:"id"`
 	Title           string       `json:"title"`
 	Status          string       `json:"status"`
+	DisplayStatus   string       `json:"display_status"`
+	IsArchived      bool         `json:"is_archived"`
 	Tags            []string     `json:"tags"`
 	SyncedTags      []string     `json:"synced_tags"`
 	CreatedAt       time.Time    `json:"created_at"`
@@ -264,9 +274,45 @@ type taskDTO struct {
 	Body            string       `json:"body"`
 	IsTemplate      bool         `json:"is_template"`
 	IsBacklog       bool         `json:"is_backlog"`
+	AutoSync        *autoSyncDTO `json:"auto_sync,omitempty"`
 }
 
-func toTaskDTO(t *core.Task) taskDTO {
+func resolveDisplayStatus(raw string, cfg *config.Config) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		s = string(core.StateNew)
+	}
+	if cfg != nil && len(cfg.UI.StateAliases) > 0 {
+		if alias, ok := cfg.UI.StateAliases[s]; ok && strings.TrimSpace(alias) != "" {
+			return strings.TrimSpace(alias)
+		}
+		for k, v := range cfg.UI.StateAliases {
+			if strings.EqualFold(k, s) && strings.TrimSpace(v) != "" {
+				return strings.TrimSpace(v)
+			}
+		}
+	}
+	return s
+}
+
+func archiveStatesList(cfg *config.Config) []string {
+	if cfg != nil && len(cfg.UI.ArchiveStates) > 0 {
+		return cfg.UI.ArchiveStates
+	}
+	return []string{"Done", "Closed", "Removed"}
+}
+
+func isArchiveStatus(raw string, cfg *config.Config) bool {
+	disp := resolveDisplayStatus(raw, cfg)
+	for _, as := range archiveStatesList(cfg) {
+		if strings.EqualFold(raw, as) || strings.EqualFold(disp, as) {
+			return true
+		}
+	}
+	return false
+}
+
+func toTaskDTO(t *core.Task, cfg *config.Config) taskDTO {
 	tags := t.Tags
 	if tags == nil {
 		tags = []string{}
@@ -288,10 +334,13 @@ func toTaskDTO(t *core.Task) taskDTO {
 	if status == "" {
 		status = string(core.StateNew)
 	}
+	displayStatus := resolveDisplayStatus(status, cfg)
 	return taskDTO{
 		ID:              t.ID,
 		Title:           t.Title,
 		Status:          status,
+		DisplayStatus:   displayStatus,
+		IsArchived:      isArchiveStatus(status, cfg),
 		Tags:            tags,
 		SyncedTags:      syncedTags,
 		CreatedAt:       t.CreatedAt,
@@ -313,6 +362,228 @@ func toTaskDTO(t *core.Task) taskDTO {
 		IsTemplate:      strings.HasPrefix(t.ID, "recur-"),
 		IsBacklog:       strings.HasPrefix(t.ID, "backlog-"),
 	}
+}
+
+type boardColumnDTO struct {
+	Display         string `json:"display"`
+	CanonicalStatus string `json:"canonical_status"`
+	IsArchive       bool   `json:"is_archive"`
+}
+
+func resolveCanonicalForDisplay(display string, cfg *config.Config, usedRaw map[string]string) string {
+	lowerDisp := strings.ToLower(display)
+	if cfg != nil && len(cfg.UI.StateAliases) > 0 {
+		var keys []string
+		for k, v := range cfg.UI.StateAliases {
+			if strings.EqualFold(strings.TrimSpace(v), display) {
+				keys = append(keys, k)
+			}
+		}
+		if len(keys) > 0 {
+			sort.Strings(keys)
+			if raw, ok := usedRaw[lowerDisp]; ok {
+				for _, k := range keys {
+					if strings.EqualFold(k, raw) {
+						return k
+					}
+				}
+			}
+			return keys[0]
+		}
+	}
+	if raw, ok := usedRaw[lowerDisp]; ok && raw != "" {
+		return raw
+	}
+	return display
+}
+
+// buildBoardColumns follows the same state aliasing & ordering rules as internal/ui/app.go,
+// emitting only statuses actually used by tasks (falling back to configured states only when
+// the store has no non-template tasks).
+func buildBoardColumns(tasks []*core.Task, cfg *config.Config) ([]boardColumnDTO, []boardColumnDTO) {
+	dashOrder := []string{"New", "Active", "In Progress", "Backlog"}
+	if cfg != nil && len(cfg.UI.DashboardStates) > 0 {
+		dashOrder = cfg.UI.DashboardStates
+	}
+	archStates := archiveStatesList(cfg)
+
+	usedActive := make(map[string]string)  // lower(display) -> display
+	usedArchive := make(map[string]string) // lower(display) -> display
+	usedRaw := make(map[string]string)     // lower(display) -> sample raw status
+	nonTemplateCount := 0
+
+	for _, t := range tasks {
+		if strings.HasPrefix(t.ID, "recur-") {
+			continue
+		}
+		nonTemplateCount++
+		raw := strings.TrimSpace(string(t.Status))
+		if raw == "" {
+			raw = string(core.StateNew)
+		}
+		disp := resolveDisplayStatus(raw, cfg)
+		key := strings.ToLower(disp)
+		if _, exists := usedRaw[key]; !exists {
+			usedRaw[key] = raw
+		}
+		if isArchiveStatus(raw, cfg) {
+			if _, exists := usedArchive[key]; !exists {
+				usedArchive[key] = disp
+			}
+		} else {
+			if _, exists := usedActive[key]; !exists {
+				usedActive[key] = disp
+			}
+		}
+	}
+
+	var cols []boardColumnDTO
+	seenCols := make(map[string]bool)
+	addCol := func(display string, isArchive bool) {
+		k := strings.ToLower(display)
+		if seenCols[k] {
+			return
+		}
+		seenCols[k] = true
+		cols = append(cols, boardColumnDTO{
+			Display:         display,
+			CanonicalStatus: resolveCanonicalForDisplay(display, cfg, usedRaw),
+			IsArchive:       isArchive,
+		})
+	}
+
+	if nonTemplateCount == 0 {
+		// Empty store fallback: configured dashboard states (or New/Active) + primary archive.
+		if cfg != nil && len(cfg.UI.DashboardStates) > 0 {
+			for _, st := range cfg.UI.DashboardStates {
+				addCol(st, false)
+			}
+		} else {
+			addCol("New", false)
+			addCol("Active", false)
+		}
+		primaryArch := "Closed"
+		for _, a := range archStates {
+			if strings.EqualFold(a, "Closed") {
+				primaryArch = a
+				break
+			}
+		}
+		if primaryArch == "Closed" && len(archStates) > 0 && !strings.EqualFold(archStates[0], "Closed") {
+			// Keep Closed if present in archStates, otherwise use first configured archive state.
+			foundClosed := false
+			for _, a := range archStates {
+				if strings.EqualFold(a, "Closed") {
+					foundClosed = true
+					break
+				}
+			}
+			if !foundClosed {
+				primaryArch = archStates[0]
+			}
+		}
+		addCol(primaryArch, true)
+	} else {
+		// 1. Add used active statuses in left-to-right Kanban flow order:
+		//    New / Backlog -> Ready -> Active -> In Progress -> Blocked -> Verify
+		boardFlowOrder := []string{"New", "Backlog", "Ready", "Active", "In Progress", "Blocked", "Verify"}
+		remainingActive := make(map[string]string, len(usedActive))
+		for k, v := range usedActive {
+			remainingActive[k] = v
+		}
+		for _, st := range boardFlowOrder {
+			k := strings.ToLower(st)
+			if disp, ok := remainingActive[k]; ok {
+				addCol(disp, false)
+				delete(remainingActive, k)
+			}
+		}
+		// 2. Any other used statuses from configured DashboardStates in configured order.
+		for _, st := range dashOrder {
+			k := strings.ToLower(st)
+			if disp, ok := remainingActive[k]; ok {
+				addCol(disp, false)
+				delete(remainingActive, k)
+			}
+		}
+		// 3. Any remaining dynamically discovered used active statuses alphabetically.
+		extraKeys := make([]string, 0, len(remainingActive))
+		for k := range remainingActive {
+			extraKeys = append(extraKeys, k)
+		}
+		sort.Strings(extraKeys)
+		for _, k := range extraKeys {
+			addCol(remainingActive[k], false)
+		}
+		// 4. Add primary used archive status (Closed) rightmost.
+		if len(usedArchive) > 0 {
+			chosenArch := ""
+			for _, a := range archStates {
+				if _, ok := usedArchive[strings.ToLower(a)]; ok {
+					chosenArch = a
+					break
+				}
+			}
+			if chosenArch == "" {
+				archKeys := make([]string, 0, len(usedArchive))
+				for k := range usedArchive {
+					archKeys = append(archKeys, k)
+				}
+				sort.Strings(archKeys)
+				chosenArch = usedArchive[archKeys[0]]
+			}
+			addCol(chosenArch, true)
+		}
+	}
+
+	// Build available_statuses for dropdowns: all board columns + configured dashboard/archive states
+	// (so users can transition a card into a configured state even when it currently has 0 tasks).
+	avail := make([]boardColumnDTO, 0, len(cols)+len(dashOrder)+1)
+	seenAvail := make(map[string]bool)
+	addAvail := func(c boardColumnDTO) {
+		k := strings.ToLower(c.Display)
+		if seenAvail[k] {
+			return
+		}
+		seenAvail[k] = true
+		avail = append(avail, c)
+	}
+	for _, c := range cols {
+		addAvail(c)
+	}
+	if cfg != nil && len(cfg.UI.DashboardStates) > 0 {
+		for _, st := range cfg.UI.DashboardStates {
+			addAvail(boardColumnDTO{
+				Display:         st,
+				CanonicalStatus: resolveCanonicalForDisplay(st, cfg, usedRaw),
+				IsArchive:       false,
+			})
+		}
+	}
+	// Ensure at least one archive/closed option is available in dropdowns.
+	hasArchiveAvail := false
+	for _, a := range avail {
+		if a.IsArchive {
+			hasArchiveAvail = true
+			break
+		}
+	}
+	if !hasArchiveAvail && len(archStates) > 0 {
+		chosen := archStates[0]
+		for _, a := range archStates {
+			if strings.EqualFold(a, "Closed") {
+				chosen = a
+				break
+			}
+		}
+		addAvail(boardColumnDTO{
+			Display:         chosen,
+			CanonicalStatus: resolveCanonicalForDisplay(chosen, cfg, usedRaw),
+			IsArchive:       true,
+		})
+	}
+
+	return cols, avail
 }
 
 type uiConfigDTO struct {
@@ -343,12 +614,14 @@ type summaryDTO struct {
 }
 
 type boardResponse struct {
-	AppName    string      `json:"app_name"`
-	AppVersion string      `json:"app_version"`
-	DataDir    string      `json:"data_dir"`
-	Config     uiConfigDTO `json:"config"`
-	Tasks      []taskDTO   `json:"tasks"`
-	Summary    summaryDTO  `json:"summary"`
+	AppName           string           `json:"app_name"`
+	AppVersion        string           `json:"app_version"`
+	DataDir           string           `json:"data_dir"`
+	Config            uiConfigDTO      `json:"config"`
+	BoardColumns      []boardColumnDTO `json:"board_columns"`
+	AvailableStatuses []boardColumnDTO `json:"available_statuses"`
+	Tasks             []taskDTO        `json:"tasks"`
+	Summary           summaryDTO       `json:"summary"`
 }
 
 func buildUIConfigDTO(cfg *config.Config) uiConfigDTO {
@@ -555,19 +828,22 @@ func (s *Server) handleGetBoard(w http.ResponseWriter, r *http.Request) {
 		return tasks[i].ID > tasks[j].ID
 	})
 
+	cfg := s.safeLoadConfig()
 	dtos := make([]taskDTO, 0, len(tasks))
 	for _, t := range tasks {
-		dtos = append(dtos, toTaskDTO(t))
+		dtos = append(dtos, toTaskDTO(t, cfg))
 	}
 
-	cfg := s.safeLoadConfig()
+	boardCols, availStatuses := buildBoardColumns(tasks, cfg)
 	writeJSON(w, http.StatusOK, boardResponse{
-		AppName:    "Tally",
-		AppVersion: version.Version,
-		DataDir:    s.dataDir,
-		Config:     buildUIConfigDTO(cfg),
-		Tasks:      dtos,
-		Summary:    computeSummary(tasks, time.Now()),
+		AppName:           "Tally",
+		AppVersion:        version.Version,
+		DataDir:           s.dataDir,
+		Config:            buildUIConfigDTO(cfg),
+		BoardColumns:      boardCols,
+		AvailableStatuses: availStatuses,
+		Tasks:             dtos,
+		Summary:           computeSummary(tasks, time.Now()),
 	})
 }
 
@@ -638,9 +914,10 @@ func (s *Server) handleListTasks(w http.ResponseWriter, r *http.Request) {
 	sort.Slice(tasks, func(i, j int) bool {
 		return tasks[i].ID > tasks[j].ID
 	})
+	cfg := s.safeLoadConfig()
 	dtos := make([]taskDTO, 0, len(tasks))
 	for _, t := range tasks {
-		dtos = append(dtos, toTaskDTO(t))
+		dtos = append(dtos, toTaskDTO(t, cfg))
 	}
 	writeJSON(w, http.StatusOK, dtos)
 }
@@ -713,7 +990,14 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 		_ = s.app.Store.CommitChanges(fmt.Sprintf("tally web: Updated initial fields for %s", task.ID))
 	}
 
-	writeJSON(w, http.StatusCreated, toTaskDTO(task))
+	cfg := s.safeLoadConfig()
+	autoSync := s.tryAutoPush(cfg, task.ID)
+	if reloaded, err := s.app.Store.Load(task.ID); err == nil {
+		task = reloaded
+	}
+	dto := toTaskDTO(task, cfg)
+	dto.AutoSync = autoSync
+	writeJSON(w, http.StatusCreated, dto)
 }
 
 type gitCommitDTO struct {
@@ -773,7 +1057,7 @@ func (s *Server) handleGetTask(w http.ResponseWriter, r *http.Request) {
 	}
 	path := s.app.Store.GetTaskPath(task.ID)
 	writeJSON(w, http.StatusOK, taskDetailResponse{
-		Task:       toTaskDTO(task),
+		Task:       toTaskDTO(task, s.safeLoadConfig()),
 		Path:       path,
 		GitHistory: s.readTaskGitHistory(path),
 	})
@@ -874,7 +1158,7 @@ func (s *Server) handleUpdateTask(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = s.app.Store.CommitChanges(fmt.Sprintf("tally edit: Modified task %s", task.ID))
 
-	writeJSON(w, http.StatusOK, toTaskDTO(task))
+	writeJSON(w, http.StatusOK, toTaskDTO(task, s.safeLoadConfig()))
 }
 
 type statusUpdateRequest struct {
@@ -910,7 +1194,50 @@ func (s *Server) handleUpdateTaskStatus(w http.ResponseWriter, r *http.Request) 
 		writeError(w, code, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, toTaskDTO(task))
+	cfg := s.safeLoadConfig()
+	autoSync := s.tryAutoPush(cfg, task.ID)
+	if reloaded, err := s.app.Store.Load(task.ID); err == nil {
+		task = reloaded
+	}
+	dto := toTaskDTO(task, cfg)
+	dto.AutoSync = autoSync
+	writeJSON(w, http.StatusOK, dto)
+}
+
+func (s *Server) tryAutoPush(cfg *config.Config, taskID string) *autoSyncDTO {
+	// Never auto-push recurring templates.
+	if strings.HasPrefix(taskID, "recur-") {
+		return &autoSyncDTO{Skipped: true}
+	}
+	adoPat, spToken, err := syncCredentials(cfg)
+	if err != nil {
+		// ADO is not configured / offline mode: skip silently.
+		return &autoSyncDTO{Skipped: true}
+	}
+
+	var conflicts []*core.Task
+	var syncErr error
+	logs := collectLogs(func(ch chan<- string) {
+		conflicts, syncErr = s.app.SyncSingle(cfg, adoPat, spToken, taskID, ch)
+	})
+	if syncErr != nil {
+		return &autoSyncDTO{
+			Pushed: false,
+			Error:  syncErr.Error(),
+			Logs:   logs,
+		}
+	}
+	_ = s.app.Store.CommitChanges(fmt.Sprintf("tally push: Auto-pushed task %s to ADO", taskID))
+
+	cDTOs := make([]taskDTO, 0, len(conflicts))
+	for _, c := range conflicts {
+		cDTOs = append(cDTOs, toTaskDTO(c, cfg))
+	}
+	return &autoSyncDTO{
+		Pushed:    len(cDTOs) == 0,
+		Logs:      logs,
+		Conflicts: cDTOs,
+	}
 }
 
 type pointsUpdateRequest struct {
@@ -945,7 +1272,7 @@ func (s *Server) handleUpdateTaskPoints(w http.ResponseWriter, r *http.Request) 
 		writeError(w, code, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, toTaskDTO(task))
+	writeJSON(w, http.StatusOK, toTaskDTO(task, s.safeLoadConfig()))
 }
 
 type logTimeRequest struct {
@@ -1015,7 +1342,7 @@ func (s *Server) handleLogTime(w http.ResponseWriter, r *http.Request) {
 		writeError(w, code, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, toTaskDTO(task))
+	writeJSON(w, http.StatusOK, toTaskDTO(task, cfg))
 }
 
 func (s *Server) handleStartTask(w http.ResponseWriter, r *http.Request) {
@@ -1138,7 +1465,7 @@ func (s *Server) handleSyncFetch(w http.ResponseWriter, r *http.Request) {
 
 	cDTOs := make([]taskDTO, 0, len(conflicts))
 	for _, c := range conflicts {
-		cDTOs = append(cDTOs, toTaskDTO(c))
+		cDTOs = append(cDTOs, toTaskDTO(c, cfg))
 	}
 	writeJSON(w, http.StatusOK, syncResponse{Logs: logs, Conflicts: cDTOs})
 }
@@ -1195,7 +1522,7 @@ func (s *Server) handleSyncPushSingle(w http.ResponseWriter, r *http.Request) {
 
 	cDTOs := make([]taskDTO, 0, len(conflicts))
 	for _, c := range conflicts {
-		cDTOs = append(cDTOs, toTaskDTO(c))
+		cDTOs = append(cDTOs, toTaskDTO(c, cfg))
 	}
 	writeJSON(w, http.StatusOK, syncResponse{Logs: logs, Conflicts: cDTOs})
 }
@@ -1240,7 +1567,7 @@ func (s *Server) handleResolveConflict(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_ = s.app.Store.CommitChanges(fmt.Sprintf("tally conflict: Overwrote local %s with remote ADO rev %d", local.ID, local.ADORev))
-		writeJSON(w, http.StatusOK, toTaskDTO(local))
+		writeJSON(w, http.StatusOK, toTaskDTO(local, s.safeLoadConfig()))
 	case "keep_local":
 		local, err := s.app.Store.Load(req.Remote.ID)
 		if err != nil {
@@ -1254,7 +1581,7 @@ func (s *Server) handleResolveConflict(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_ = s.app.Store.CommitChanges(fmt.Sprintf("tally conflict: Kept local %s at ADO rev %d", local.ID, local.ADORev))
-		writeJSON(w, http.StatusOK, toTaskDTO(local))
+		writeJSON(w, http.StatusOK, toTaskDTO(local, s.safeLoadConfig()))
 	default:
 		writeError(w, http.StatusBadRequest, "action must be 'overwrite' or 'keep_local'")
 	}

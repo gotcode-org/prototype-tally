@@ -98,22 +98,37 @@
     return d.toLocaleString();
   }
 
-  function isArchiveStatus(status) {
-    const s = String(status || "").toLowerCase();
+  function resolveDisplayStatus(raw) {
+    const s = String(raw || "New").trim() || "New";
+    const aliases = state.board?.config?.state_aliases || {};
+    if (aliases[s]) return aliases[s];
+    for (const [k, v] of Object.entries(aliases)) {
+      if (k.toLowerCase() === s.toLowerCase() && v) return v;
+    }
+    return s;
+  }
+
+  function isArchiveStatus(statusOrTask) {
+    if (statusOrTask && typeof statusOrTask === "object") {
+      if (typeof statusOrTask.is_archived === "boolean") return statusOrTask.is_archived;
+      statusOrTask = statusOrTask.status;
+    }
+    const raw = String(statusOrTask || "").toLowerCase();
+    const disp = resolveDisplayStatus(statusOrTask).toLowerCase();
     const list = (state.board?.config?.archive_states || ["Done", "Closed", "Removed"]).map((x) => x.toLowerCase());
-    return list.includes(s) || s === "completed" || s === "resolved";
+    return list.includes(raw) || list.includes(disp);
   }
 
   function isBlockedStatus(status) {
-    const s = String(status || "").toLowerCase();
+    const s = resolveDisplayStatus(status).toLowerCase();
     return ["blocked", "paused", "on hold", "waiting"].includes(s);
   }
 
   function statusBadgeClass(status) {
-    const s = String(status || "").toLowerCase();
-    if (isArchiveStatus(s)) return "status-badge status-archive";
-    if (isBlockedStatus(s)) return "status-badge status-blocked";
-    if (s === "backlog" || s === "new") return "status-badge status-muted";
+    const disp = resolveDisplayStatus(status).toLowerCase();
+    if (isArchiveStatus(status)) return "status-badge status-archive";
+    if (isBlockedStatus(status)) return "status-badge status-blocked";
+    if (disp === "backlog" || disp === "new") return "status-badge status-muted";
     return "status-badge";
   }
 
@@ -124,36 +139,19 @@
     return "meta-chip chip-task";
   }
 
-  function getBoardStatuses() {
-    const dash = state.board?.config?.dashboard_states || ["New", "Active", "In Progress", "Backlog"];
-    const arch = state.board?.config?.archive_states || ["Done", "Closed", "Removed"];
-    const cols = [...dash];
-    // Include primary closed/done column on the Agile Board so cards can be dragged to completion.
-    const primaryDone = arch.find((s) => s.toLowerCase() === "closed") || arch[0] || "Closed";
-    if (!cols.some((c) => c.toLowerCase() === primaryDone.toLowerCase())) {
-      cols.push(primaryDone);
-    }
-    // Include any dynamically discovered non-template task statuses not already represented.
-    for (const t of state.board?.tasks || []) {
-      if (t.is_template) continue;
-      const st = String(t.status || "New");
-      if (isArchiveStatus(st)) continue;
-      if (!cols.some((c) => c.toLowerCase() === st.toLowerCase())) {
-        cols.push(st);
-      }
-    }
-    return cols;
+  function getBoardColumns() {
+    return state.board?.board_columns || [];
   }
 
-  function getAllKnownStatuses() {
-    const set = new Set();
-    for (const s of state.board?.config?.dashboard_states || []) set.add(s);
-    for (const s of state.board?.config?.archive_states || []) set.add(s);
-    for (const s of ["New", "Active", "In Progress", "Backlog", "Paused", "Blocked", "Done", "Closed"]) set.add(s);
-    for (const t of state.board?.tasks || []) {
-      if (t.status) set.add(t.status);
+  function getAvailableStatuses() {
+    return state.board?.available_statuses || getBoardColumns();
+  }
+
+  function statusOptionLabel(opt) {
+    if (opt.canonical_status && opt.canonical_status.toLowerCase() !== opt.display.toLowerCase()) {
+      return `${opt.display} (${opt.canonical_status})`;
     }
-    return Array.from(set);
+    return opt.display;
   }
 
   function getAllSwimlanes() {
@@ -181,6 +179,7 @@
       t.ado_id ? `ado-${t.ado_id}` : "",
       t.title,
       t.status,
+      t.display_status,
       t.ado_type,
       t.swimlane,
       t.parent_id,
@@ -235,11 +234,25 @@
   }
 
   function syncFilterDropdowns() {
-    const statuses = getAllKnownStatuses();
     const statusSel = document.getElementById("filter-status");
+    let statusValues = [];
+    if (state.view === "grid") {
+      // Data Grid shows whatever raw status is on each item.
+      const rawSet = new Set();
+      for (const t of state.board?.tasks || []) {
+        if (t.status) rawSet.add(t.status);
+      }
+      statusValues = Array.from(rawSet).sort((a, b) => a.localeCompare(b));
+    } else {
+      // Agile Board keeps status options strictly to the board columns.
+      statusValues = getBoardColumns().map((c) => c.display);
+    }
     statusSel.innerHTML = `<option value="all">All Statuses</option>` +
-      statuses.map((s) => `<option value="${escapeHTML(s)}">${escapeHTML(s)}</option>`).join("");
-    statusSel.value = statuses.includes(state.filters.status) ? state.filters.status : "all";
+      statusValues.map((s) => `<option value="${escapeHTML(s)}">${escapeHTML(s)}</option>`).join("");
+    if (state.filters.status !== "all" && !statusValues.some((v) => v.toLowerCase() === state.filters.status.toLowerCase())) {
+      state.filters.status = "all";
+    }
+    statusSel.value = state.filters.status;
 
     const swimlanes = getAllSwimlanes();
     const laneSel = document.getElementById("filter-swimlane");
@@ -365,7 +378,10 @@
         if (typ.toLowerCase() !== state.filters.adoType.toLowerCase()) return false;
       }
       if (state.filters.status !== "all") {
-        if (String(t.status || "").toLowerCase() !== state.filters.status.toLowerCase()) return false;
+        const want = state.filters.status.toLowerCase();
+        const disp = String(t.display_status || resolveDisplayStatus(t.status)).toLowerCase();
+        const raw = String(t.status || "").toLowerCase();
+        if (disp !== want && raw !== want) return false;
       }
       if (state.filters.swimlane !== "all") {
         if (t.swimlane !== state.filters.swimlane) return false;
@@ -410,50 +426,75 @@
 
   // --- Agile Board View ---
 
-  function renderAgileBoard() {
-    const columns = getBoardStatuses();
-    const tasks = getBoardTasks();
-    const archStates = state.board.config.archive_states || ["Done", "Closed", "Removed"];
-    const primaryArchiveCol = columns.find((c) => isArchiveStatus(c)) || archStates[0] || "Closed";
+  const CLOSED_BOARD_WINDOW_MS = 48 * 60 * 60 * 1000; // 48 hours
 
-    const byCol = new Map(columns.map((c) => [c, []]));
+  function isWithinClosedWindow(task) {
+    const ts = new Date(task.updated_at || task.created_at).getTime();
+    if (Number.isNaN(ts)) return false;
+    return Date.now() - ts <= CLOSED_BOARD_WINDOW_MS;
+  }
+
+  function renderAgileBoard() {
+    const columns = getBoardColumns().map((c) => ({ ...c }));
+    const moveChoices = columns;
+    const tasks = getBoardTasks();
+    const primaryArchiveCol = columns.find((c) => c.is_archive);
+    const limitClosedTo48h = state.filters.scope !== "archive";
+
+    const byCol = new Map(columns.map((c) => [c.display.toLowerCase(), []]));
+    let hiddenOldClosedCount = 0;
+
     for (const t of tasks) {
-      const st = String(t.status || "New");
-      let matched = columns.find((c) => c.toLowerCase() === st.toLowerCase());
-      if (!matched && isArchiveStatus(st)) {
+      const disp = String(t.display_status || resolveDisplayStatus(t.status));
+      let matched = columns.find((c) => c.display.toLowerCase() === disp.toLowerCase());
+      if (!matched && isArchiveStatus(t)) {
         matched = primaryArchiveCol;
       }
       if (!matched) {
-        columns.push(st);
-        byCol.set(st, []);
-        matched = st;
+        const extra = { display: disp, canonical_status: t.status || disp, is_archive: isArchiveStatus(t) };
+        columns.push(extra);
+        byCol.set(extra.display.toLowerCase(), []);
+        matched = extra;
       }
-      byCol.get(matched).push(t);
+      if (matched.is_archive && limitClosedTo48h && !isWithinClosedWindow(t)) {
+        hiddenOldClosedCount++;
+        continue;
+      }
+      byCol.get(matched.display.toLowerCase()).push(t);
     }
 
     const html = columns
-      .map((colStatus) => {
-        const colTasks = byCol.get(colStatus) || [];
+      .map((col) => {
+        const colStatus = col.display;
+        const colTasks = byCol.get(colStatus.toLowerCase()) || [];
         let dotClass = "col-dot";
-        if (isArchiveStatus(colStatus)) dotClass += " col-dot-archive";
+        if (col.is_archive || isArchiveStatus(colStatus)) dotClass += " col-dot-archive";
         else if (isBlockedStatus(colStatus)) dotClass += " col-dot-blocked";
         else if (colStatus.toLowerCase() === "backlog" || colStatus.toLowerCase() === "new") dotClass += " col-dot-backlog";
         else dotClass += " col-dot-active";
 
         const cardsHTML =
           colTasks.length === 0
-            ? `<div class="col-empty">Drop task here</div>`
+            ? `<div class="col-empty">${col.is_archive && limitClosedTo48h ? "No tasks closed in past 48h" : "Drop task here"}</div>`
             : colTasks
                 .map((t) => {
                   const isSelected = state.selectedID === t.id;
-                  const moveOptions = columns
-                    .map((s) => `<option value="${escapeHTML(s)}"${s.toLowerCase() === String(t.status).toLowerCase() ? " selected" : ""}>${escapeHTML(s)}</option>`)
+                  const taskDisp = String(t.display_status || resolveDisplayStatus(t.status));
+                  const moveOptions = moveChoices
+                    .map((opt) => {
+                      const selected = opt.display.toLowerCase() === taskDisp.toLowerCase() ||
+                        opt.canonical_status.toLowerCase() === String(t.status).toLowerCase();
+                      return `<option value="${escapeHTML(opt.canonical_status)}"${selected ? " selected" : ""}>${escapeHTML(opt.display)}</option>`;
+                    })
                     .join("");
+                  const aliasTitle = t.display_status && t.display_status.toLowerCase() !== String(t.status).toLowerCase()
+                    ? ` title="ADO state: ${escapeHTML(t.status)}"`
+                    : "";
                   return `
                     <article class="task-card${isSelected ? " selected" : ""}"
                              draggable="true"
                              data-task-id="${escapeHTML(t.id)}"
-                             data-open-task="${escapeHTML(t.id)}">
+                             data-open-task="${escapeHTML(t.id)}"${aliasTitle}>
                       <div class="card-top">
                         <div class="card-ids">
                           <span class="id-chip">${escapeHTML(t.id)}</span>
@@ -481,16 +522,24 @@
                 })
                 .join("");
 
+        const archiveNotice =
+          col.is_archive && limitClosedTo48h && hiddenOldClosedCount > 0
+            ? `<button type="button" class="col-archive-note" data-open-archive-grid="true">
+                 Showing last 48h · ${hiddenOldClosedCount} older in Archive →
+               </button>`
+            : "";
+
         return `
-          <div class="kanban-col" data-drop-status="${escapeHTML(colStatus)}">
+          <div class="kanban-col" data-drop-status="${escapeHTML(col.canonical_status)}" data-drop-display="${escapeHTML(colStatus)}">
             <div class="kanban-col-header">
-              <div class="kanban-col-title">
+              <div class="kanban-col-title" title="${col.canonical_status !== colStatus ? `Raw state: ${escapeHTML(col.canonical_status)}` : escapeHTML(colStatus)}">
                 <span class="${dotClass}"></span>
                 <span>${escapeHTML(colStatus)}</span>
+                ${col.is_archive && limitClosedTo48h ? `<span class="col-window-tag">48h</span>` : ""}
               </div>
               <span class="col-count">${colTasks.length}</span>
             </div>
-            <div class="kanban-col-body">${cardsHTML}</div>
+            <div class="kanban-col-body">${cardsHTML}${archiveNotice}</div>
           </div>
         `;
       })
@@ -537,12 +586,38 @@
         col.classList.remove("drag-over");
         const taskID = state.dragTaskID || (e.dataTransfer ? e.dataTransfer.getData("text/plain") : "");
         const targetStatus = col.getAttribute("data-drop-status");
+        const targetDisplay = col.getAttribute("data-drop-display") || targetStatus;
         if (!taskID || !targetStatus) return;
         const task = state.board.tasks.find((t) => t.id === taskID);
-        if (!task || String(task.status).toLowerCase() === targetStatus.toLowerCase()) return;
+        if (!task) return;
+        const curDisp = String(task.display_status || resolveDisplayStatus(task.status));
+        if (curDisp.toLowerCase() === targetDisplay.toLowerCase() || String(task.status).toLowerCase() === targetStatus.toLowerCase()) return;
         await moveTaskToStatus(taskID, targetStatus);
       });
     });
+  }
+
+  function handleAutoSyncFeedback(actionSummary, dto) {
+    const sync = dto?.auto_sync;
+    if (!sync || sync.skipped) {
+      showToast(actionSummary);
+      return;
+    }
+    if (sync.conflicts && sync.conflicts.length > 0) {
+      showToast(`${actionSummary} — ADO conflict detected`, true);
+      showConflictModal(sync.conflicts, sync.logs || []);
+      return;
+    }
+    if (sync.error) {
+      showToast(`${actionSummary} (saved locally; ADO push failed: ${sync.error})`, true);
+      return;
+    }
+    if (sync.pushed) {
+      const adoSuffix = dto.ado_id != null ? ` · synced ADO-${dto.ado_id}` : " · pushed to ADO";
+      showToast(`${actionSummary}${adoSuffix}`);
+      return;
+    }
+    showToast(actionSummary);
   }
 
   async function moveTaskToStatus(taskID, newStatus) {
@@ -551,8 +626,11 @@
         method: "PATCH",
         body: JSON.stringify({ status: newStatus }),
       });
-      showToast(`Moved ${updated.id} → ${updated.status}`);
+      const label = updated.display_status && updated.display_status !== updated.status
+        ? `${updated.display_status} (${updated.status})`
+        : updated.status;
       await loadBoard(true);
+      handleAutoSyncFeedback(`Moved ${updated.id} → ${label}`, updated);
     } catch (err) {
       showToast(err.message, true);
       await loadBoard(false);
@@ -800,7 +878,10 @@
     }
 
     const t = state.detail.task;
-    const statuses = getAllKnownStatuses();
+    const statusOptions = [...getAvailableStatuses()];
+    if (t.status && !statusOptions.some((o) => o.canonical_status.toLowerCase() === String(t.status).toLowerCase())) {
+      statusOptions.push({ display: t.display_status || resolveDisplayStatus(t.status), canonical_status: t.status, is_archive: t.is_archived });
+    }
     const swimlanes = getAllSwimlanes();
     const otherTasks = state.board.tasks.filter((x) => x.id !== t.id && !x.is_template);
     const subtasks = state.board.tasks.filter((x) => x.parent_id === t.id);
@@ -834,7 +915,7 @@
             <div class="field" data-field="status">
               <label for="ed-status">Status *</label>
               <select id="ed-status" name="status">
-                ${statuses.map((s) => `<option value="${escapeHTML(s)}"${s.toLowerCase() === String(t.status).toLowerCase() ? " selected" : ""}>${escapeHTML(s)}</option>`).join("")}
+                ${statusOptions.map((opt) => `<option value="${escapeHTML(opt.canonical_status)}"${opt.canonical_status.toLowerCase() === String(t.status).toLowerCase() ? " selected" : ""}>${escapeHTML(statusOptionLabel(opt))}</option>`).join("")}
               </select>
             </div>
             <div class="field" data-field="ado_type">
@@ -885,7 +966,7 @@
                     .map(
                       (st) => `<button type="button" class="readonly-link-btn" data-open-task="${escapeHTML(st.id)}">
                         <span>${escapeHTML(st.title)} <span class="id-chip">${escapeHTML(st.id)}</span></span>
-                        <span class="${statusBadgeClass(st.status)}">${escapeHTML(st.status)}</span>
+                        <span class="${statusBadgeClass(st.status)}">${escapeHTML(st.display_status || st.status)}</span>
                       </button>`
                     )
                     .join("")}
@@ -1232,7 +1313,7 @@
   }
 
   function openCreateTaskModal() {
-    const statuses = getAllKnownStatuses();
+    const statusOptions = getAvailableStatuses();
     const swimlanes = getAllSwimlanes();
     const defaultLane = state.filters.swimlane !== "all" ? state.filters.swimlane : (state.board.config.default_swimlane || "");
     const parents = state.board.tasks.filter((t) => !t.is_template);
@@ -1248,7 +1329,7 @@
         <div class="form-row-3">
           <div class="field">
             <label>Status</label>
-            <select name="status">${statuses.map((s) => `<option value="${escapeHTML(s)}"${s === "New" ? " selected" : ""}>${escapeHTML(s)}</option>`).join("")}</select>
+            <select name="status">${statusOptions.map((opt) => `<option value="${escapeHTML(opt.canonical_status)}"${opt.display.toLowerCase() === "new" ? " selected" : ""}>${escapeHTML(statusOptionLabel(opt))}</option>`).join("")}</select>
           </div>
           <div class="field">
             <label>ADO Type</label>
@@ -1337,9 +1418,9 @@
           body: JSON.stringify(payload),
         });
         closeModal();
-        showToast(`Created task ${created.id}`);
         await loadBoard(false);
         await openEditor(created.id, "edit");
+        handleAutoSyncFeedback(`Created task ${created.id}`, created);
       } catch (err) {
         document.getElementById("modal-error").innerHTML = `<div class="editor-error-banner">${escapeHTML(err.message)}</div>`;
       }
@@ -1414,6 +1495,7 @@
     if (!["board", "grid", "reports"].includes(nextView)) return;
     state.view = nextView;
     window.history.replaceState(null, "", `#${nextView}`);
+    syncFilterDropdowns();
     renderAll();
     if (nextView === "reports") {
       loadStandup();
@@ -1427,6 +1509,13 @@
     if (quickLog) {
       e.stopPropagation();
       openEditor(quickLog.getAttribute("data-quick-log"), "logs");
+      return;
+    }
+
+    const archiveGridBtn = e.target.closest("[data-open-archive-grid]");
+    if (archiveGridBtn) {
+      state.filters.scope = "archive";
+      switchView("grid");
       return;
     }
 

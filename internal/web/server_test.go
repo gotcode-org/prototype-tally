@@ -332,6 +332,191 @@ func TestFullTaskLifecycleAndFieldPreservation(t *testing.T) {
 	_ = filepath.Clean(reportsDir)
 }
 
+func TestBoardColumnsOnlyUsedAndStateAliases(t *testing.T) {
+	baseDir := t.TempDir()
+	st, err := store.NewStore(baseDir)
+	if err != nil {
+		t.Fatalf("NewStore failed: %v", err)
+	}
+	app := core.NewApp(st)
+	cfg := &config.Config{}
+	cfg.UI.DashboardStates = []string{"Active", "Verify", "Blocked", "New", "UnusedState"}
+	cfg.UI.ArchiveStates = []string{"Closed", "Done", "Removed"}
+	cfg.UI.StateAliases = map[string]string{
+		"Development Complete": "Verify",
+	}
+
+	srv, err := NewServer(Config{
+		App:        app,
+		DataDir:    baseDir,
+		ReportsDir: t.TempDir(),
+		ConfigLoader: func() (*config.Config, error) {
+			return cfg, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer failed: %v", err)
+	}
+
+	// Seed tasks using New, Ready, Active, Blocked, Development Complete (-> Verify), Closed
+	for _, item := range []struct {
+		title  string
+		status string
+	}{
+		{"Active work", "Active"},
+		{"Dev complete item", "Development Complete"},
+		{"Blocked item", "Blocked"},
+		{"Closed item", "Closed"},
+		{"New item", "New"},
+		{"Ready item", "Ready"},
+	} {
+		tk, err := app.AddTask(item.title, "Story", nil, "", "", "")
+		if err != nil {
+			t.Fatalf("AddTask failed: %v", err)
+		}
+		if _, err := app.SetState(tk.ID, item.status); err != nil {
+			t.Fatalf("SetState failed: %v", err)
+		}
+	}
+
+	rec := doJSON(t, srv.Handler(), http.MethodGet, "/api/board", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/board failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var board boardResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &board); err != nil {
+		t.Fatalf("unmarshal board: %v", err)
+	}
+
+	// Board columns must ONLY contain used statuses in left-to-right Kanban flow order:
+	// New -> Ready -> Active -> Blocked -> Verify -> Closed
+	wantCols := []string{"New", "Ready", "Active", "Blocked", "Verify", "Closed"}
+	if len(board.BoardColumns) != len(wantCols) {
+		t.Fatalf("expected %d board columns %v, got %+v", len(wantCols), wantCols, board.BoardColumns)
+	}
+	for i, want := range wantCols {
+		if board.BoardColumns[i].Display != want {
+			t.Errorf("col[%d] display = %q; want %q", i, board.BoardColumns[i].Display, want)
+		}
+	}
+	if board.BoardColumns[4].CanonicalStatus != "Development Complete" {
+		t.Errorf("Verify column canonical_status = %q; want %q", board.BoardColumns[4].CanonicalStatus, "Development Complete")
+	}
+
+	// Verify task with raw status "Development Complete" gets DisplayStatus == "Verify"
+	foundDevComplete := false
+	for _, tk := range board.Tasks {
+		if tk.Status == "Development Complete" {
+			foundDevComplete = true
+			if tk.DisplayStatus != "Verify" {
+				t.Errorf("expected DisplayStatus 'Verify' for 'Development Complete', got %q", tk.DisplayStatus)
+			}
+		}
+	}
+	if !foundDevComplete {
+		t.Fatal("did not find 'Development Complete' task in board response")
+	}
+}
+
+func TestAutoPushOnCreateAndBoardStatusMove(t *testing.T) {
+	var createCalled bool
+	var patchCalled bool
+	var patchedState string
+
+	mockADO := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/_apis/wit/workitems/$"):
+			createCalled = true
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":4242}`))
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/_apis/wit/workitems/4242"):
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"rev":1,"fields":{"System.State":"New","System.Tags":""}}`))
+		case r.Method == http.MethodPatch && strings.Contains(r.URL.Path, "/_apis/wit/workitems/4242"):
+			patchCalled = true
+			var ops []map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&ops)
+			for _, op := range ops {
+				if op["path"] == "/fields/System.State" {
+					if v, ok := op["value"].(string); ok {
+						patchedState = v
+					}
+				}
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":4242,"rev":2}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mockADO.Close()
+
+	t.Setenv("TALLY_ADO_PAT", "test-pat")
+	t.Setenv("TALLY_7PACE_TOKEN", "test-7pace")
+
+	baseDir := t.TempDir()
+	st, err := store.NewStore(baseDir)
+	if err != nil {
+		t.Fatalf("NewStore failed: %v", err)
+	}
+	app := core.NewApp(st)
+	cfg := &config.Config{}
+	cfg.ADO.Organization = mockADO.URL
+	cfg.ADO.DefaultProject = "TestProj"
+	cfg.ADO.DefaultArea = "TestProj\\Core"
+
+	srv, err := NewServer(Config{
+		App:        app,
+		DataDir:    baseDir,
+		ReportsDir: t.TempDir(),
+		ConfigLoader: func() (*config.Config, error) {
+			return cfg, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer failed: %v", err)
+	}
+
+	// 1. Creating a task should automatically push it to ADO and save the returned ADOID
+	rec := doJSON(t, srv.Handler(), http.MethodPost, "/api/tasks", map[string]any{
+		"title":    "Auto-push task",
+		"ado_type": "Story",
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("POST /api/tasks failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var created taskDTO
+	_ = json.Unmarshal(rec.Body.Bytes(), &created)
+	if !createCalled {
+		t.Fatal("expected ADO create endpoint to be called on task creation")
+	}
+	if created.ADOID == nil || *created.ADOID != 4242 {
+		t.Fatalf("expected created task ADOID=4242, got %v", created.ADOID)
+	}
+	if created.AutoSync == nil || !created.AutoSync.Pushed {
+		t.Fatalf("expected auto_sync.pushed=true on create, got %+v", created.AutoSync)
+	}
+
+	// 2. Moving card from New -> Active should automatically push state update to ADO
+	rec = doJSON(t, srv.Handler(), http.MethodPatch, "/api/tasks/"+created.ID+"/status", map[string]any{
+		"status": "Active",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PATCH status failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var moved taskDTO
+	_ = json.Unmarshal(rec.Body.Bytes(), &moved)
+	if !patchCalled {
+		t.Fatal("expected ADO PATCH endpoint to be called on status move")
+	}
+	if patchedState != "Active" {
+		t.Errorf("expected patched ADO System.State = 'Active', got %q", patchedState)
+	}
+	if moved.AutoSync == nil || !moved.AutoSync.Pushed {
+		t.Fatalf("expected auto_sync.pushed=true on status move, got %+v", moved.AutoSync)
+	}
+}
+
 func TestServeGracefulShutdown(t *testing.T) {
 	srv, _, _, _ := setupTestServer(t)
 

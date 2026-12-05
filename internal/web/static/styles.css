@@ -582,6 +582,37 @@ html, body {
   border-radius: var(--radius-sm);
 }
 
+.col-window-tag {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--zinc-900);
+  border: 1px solid var(--zinc-700);
+  color: var(--zinc-400);
+  text-transform: none;
+}
+
+.col-archive-note {
+  width: 100%;
+  margin-top: 4px;
+  padding: 8px 10px;
+  background: var(--zinc-950);
+  border: 1px dashed var(--zinc-800);
+  border-radius: var(--radius-sm);
+  color: var(--zinc-400);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  cursor: pointer;
+  text-align: center;
+}
+
+.col-archive-note:hover {
+  border-color: var(--emerald-border);
+  color: var(--emerald-400);
+}
+
 .task-card {
   background: var(--zinc-900);
   border: 1px solid var(--zinc-800);
