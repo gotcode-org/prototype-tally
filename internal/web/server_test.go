@@ -358,7 +358,8 @@ func TestBoardColumnsOnlyUsedAndStateAliases(t *testing.T) {
 		t.Fatalf("NewServer failed: %v", err)
 	}
 
-	// Seed tasks using New, Ready, Active, Blocked, Development Complete (-> Verify), Closed
+	// Seed tasks WITHOUT any task currently in Ready — Ready must still appear between New and Active
+	// with canonical_status "Ready for Development" so ADO transitions New -> Ready -> Active work.
 	for _, item := range []struct {
 		title  string
 		status string
@@ -368,7 +369,6 @@ func TestBoardColumnsOnlyUsedAndStateAliases(t *testing.T) {
 		{"Blocked item", "Blocked"},
 		{"Closed item", "Closed"},
 		{"New item", "New"},
-		{"Ready item", "Ready"},
 	} {
 		tk, err := app.AddTask(item.title, "Story", nil, "", "", "")
 		if err != nil {
@@ -388,7 +388,7 @@ func TestBoardColumnsOnlyUsedAndStateAliases(t *testing.T) {
 		t.Fatalf("unmarshal board: %v", err)
 	}
 
-	// Board columns must ONLY contain used statuses in left-to-right Kanban flow order:
+	// Board columns must follow left-to-right Kanban flow order with Ready always available:
 	// New -> Ready -> Active -> Blocked -> Verify -> Closed
 	wantCols := []string{"New", "Ready", "Active", "Blocked", "Verify", "Closed"}
 	if len(board.BoardColumns) != len(wantCols) {
@@ -398,6 +398,9 @@ func TestBoardColumnsOnlyUsedAndStateAliases(t *testing.T) {
 		if board.BoardColumns[i].Display != want {
 			t.Errorf("col[%d] display = %q; want %q", i, board.BoardColumns[i].Display, want)
 		}
+	}
+	if board.BoardColumns[1].CanonicalStatus != "Ready for Development" {
+		t.Errorf("Ready column canonical_status = %q; want %q", board.BoardColumns[1].CanonicalStatus, "Ready for Development")
 	}
 	if board.BoardColumns[4].CanonicalStatus != "Development Complete" {
 		t.Errorf("Verify column canonical_status = %q; want %q", board.BoardColumns[4].CanonicalStatus, "Development Complete")
@@ -415,6 +418,57 @@ func TestBoardColumnsOnlyUsedAndStateAliases(t *testing.T) {
 	}
 	if !foundDevComplete {
 		t.Fatal("did not find 'Development Complete' task in board response")
+	}
+}
+
+func TestEmptyBoardAlwaysExposesReadyColumn(t *testing.T) {
+	baseDir := t.TempDir()
+	st, err := store.NewStore(baseDir)
+	if err != nil {
+		t.Fatalf("NewStore failed: %v", err)
+	}
+	app := core.NewApp(st)
+	cfg := &config.Config{}
+	// Simulate a config that lists the canonical ADO state name rather than the
+	// "Ready" display alias. The board must still show a single Ready column.
+	cfg.UI.DashboardStates = []string{"New", "Ready for Development", "Active"}
+	cfg.UI.ArchiveStates = []string{"Closed"}
+
+	srv, err := NewServer(Config{
+		App:        app,
+		DataDir:    baseDir,
+		ReportsDir: t.TempDir(),
+		ConfigLoader: func() (*config.Config, error) {
+			return cfg, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer failed: %v", err)
+	}
+
+	rec := doJSON(t, srv.Handler(), http.MethodGet, "/api/board", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/board failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var board boardResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &board); err != nil {
+		t.Fatalf("unmarshal board: %v", err)
+	}
+
+	readyCols := 0
+	for _, col := range board.BoardColumns {
+		if strings.EqualFold(col.Display, "Ready") {
+			readyCols++
+			if col.CanonicalStatus != "Ready for Development" {
+				t.Errorf("Ready column canonical_status = %q; want %q", col.CanonicalStatus, "Ready for Development")
+			}
+		}
+		if strings.EqualFold(col.Display, "Ready for Development") {
+			t.Errorf("board emitted a duplicate canonical column %q", col.Display)
+		}
+	}
+	if readyCols != 1 {
+		t.Fatalf("expected exactly one Ready column, got %d (%+v)", readyCols, board.BoardColumns)
 	}
 }
 

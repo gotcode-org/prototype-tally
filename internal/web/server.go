@@ -292,6 +292,9 @@ func resolveDisplayStatus(raw string, cfg *config.Config) string {
 			}
 		}
 	}
+	if strings.EqualFold(s, "Ready for Development") {
+		return "Ready"
+	}
 	return s
 }
 
@@ -394,6 +397,9 @@ func resolveCanonicalForDisplay(display string, cfg *config.Config, usedRaw map[
 	if raw, ok := usedRaw[lowerDisp]; ok && raw != "" {
 		return raw
 	}
+	if strings.EqualFold(display, "Ready") {
+		return "Ready for Development"
+	}
 	return display
 }
 
@@ -453,14 +459,21 @@ func buildBoardColumns(tasks []*core.Task, cfg *config.Config) ([]boardColumnDTO
 	}
 
 	if nonTemplateCount == 0 {
-		// Empty store fallback: configured dashboard states (or New/Active) + primary archive.
+		// Empty store fallback: configured dashboard states (or New/Ready/Active) + primary archive.
 		if cfg != nil && len(cfg.UI.DashboardStates) > 0 {
 			for _, st := range cfg.UI.DashboardStates {
-				addCol(st, false)
+				// Normalize canonical names (e.g. "Ready for Development") to their
+				// display alias so we never emit both a "Ready" and a "Ready for
+				// Development" column.
+				addCol(resolveDisplayStatus(st, cfg), false)
 			}
 		} else {
 			addCol("New", false)
+			addCol("Ready", false)
 			addCol("Active", false)
+		}
+		if !seenCols["ready"] {
+			addCol("Ready", false)
 		}
 		primaryArch := "Closed"
 		for _, a := range archStates {
@@ -486,10 +499,14 @@ func buildBoardColumns(tasks []*core.Task, cfg *config.Config) ([]boardColumnDTO
 	} else {
 		// 1. Add used active statuses in left-to-right Kanban flow order:
 		//    New / Backlog -> Ready -> Active -> In Progress -> Blocked -> Verify
+		//    Always include "Ready" (Ready for Development) so tasks can transition New -> Ready -> Active in ADO.
 		boardFlowOrder := []string{"New", "Backlog", "Ready", "Active", "In Progress", "Blocked", "Verify"}
-		remainingActive := make(map[string]string, len(usedActive))
+		remainingActive := make(map[string]string, len(usedActive)+1)
 		for k, v := range usedActive {
 			remainingActive[k] = v
+		}
+		if _, hasReady := remainingActive["ready"]; !hasReady {
+			remainingActive["ready"] = "Ready"
 		}
 		for _, st := range boardFlowOrder {
 			k := strings.ToLower(st)

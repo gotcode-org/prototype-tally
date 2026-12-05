@@ -105,6 +105,7 @@
     for (const [k, v] of Object.entries(aliases)) {
       if (k.toLowerCase() === s.toLowerCase() && v) return v;
     }
+    if (s.toLowerCase() === "ready for development") return "Ready";
     return s;
   }
 
