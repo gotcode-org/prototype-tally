@@ -154,6 +154,14 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 	}
 }
 
+// syncWriteTimeout gives long-running ADO/7pace sync requests room to finish
+// instead of being cut off by the server's default WriteTimeout.
+const syncWriteTimeout = 30 * time.Minute
+
+func extendWriteDeadline(w http.ResponseWriter, d time.Duration) {
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(d))
+}
+
 func securityHeadersMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -1403,6 +1411,7 @@ func collectLogs(fn func(logCh chan<- string)) []string {
 }
 
 func (s *Server) handleSyncFetch(w http.ResponseWriter, r *http.Request) {
+	extendWriteDeadline(w, syncWriteTimeout)
 	cfg := s.safeLoadConfig()
 	adoPat, spToken, err := syncCredentials(cfg)
 	if err != nil {
@@ -1433,6 +1442,7 @@ func (s *Server) handleSyncFetch(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSyncPushAll(w http.ResponseWriter, r *http.Request) {
+	extendWriteDeadline(w, syncWriteTimeout)
 	cfg := s.safeLoadConfig()
 	adoPat, spToken, err := syncCredentials(cfg)
 	if err != nil {
@@ -1456,6 +1466,7 @@ func (s *Server) handleSyncPushAll(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSyncPushSingle(w http.ResponseWriter, r *http.Request) {
+	extendWriteDeadline(w, syncWriteTimeout)
 	id := r.PathValue("id")
 	if !isValidTaskID(id) {
 		writeError(w, http.StatusBadRequest, "invalid task ID")
