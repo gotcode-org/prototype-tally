@@ -47,6 +47,7 @@ func init() {
 	rootCmd.AddCommand(newStandupCmd())
 	rootCmd.AddCommand(newShellCmd())
 	rootCmd.AddCommand(newSummaryCmd())
+	rootCmd.AddCommand(newWebCmd())
 }
 
 // Execute boots the Cobra CLI framework.

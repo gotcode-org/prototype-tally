@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Tally — Crucible Command Center</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div class="shell">
+    <!-- Left Command Sidebar -->
+    <aside class="sidebar" aria-label="Command Sidebar">
+      <div class="sidebar-brand">
+        <div class="brand-mark">
+          <span class="brand-dot" aria-hidden="true"></span>
+          <span class="brand-name">TALLY</span>
+        </div>
+        <div class="brand-meta">
+          <span id="app-version" class="mono-pill"></span>
+          <span id="data-dir" class="mono-pill muted" title="Tally task store directory"></span>
+        </div>
+      </div>
+
+      <nav class="sidebar-section" aria-label="Views">
+        <div class="sidebar-label">Views</div>
+        <button id="nav-board" class="nav-item active" data-view="board" aria-current="page">
+          <span class="nav-icon" aria-hidden="true">▤</span>
+          <span class="nav-text">Agile Board</span>
+          <span id="count-board" class="nav-badge">0</span>
+        </button>
+        <button id="nav-grid" class="nav-item" data-view="grid">
+          <span class="nav-icon" aria-hidden="true">▦</span>
+          <span class="nav-text">Data Grid</span>
+          <span id="count-grid" class="nav-badge">0</span>
+        </button>
+        <button id="nav-reports" class="nav-item" data-view="reports">
+          <span class="nav-icon" aria-hidden="true">◷</span>
+          <span class="nav-text">Summary &amp; Standup</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-section">
+        <div class="sidebar-label">Actions</div>
+        <div class="sidebar-actions">
+          <button id="btn-new-task" class="cmd-btn cmd-primary">+ New Task</button>
+          <div class="sidebar-action-row">
+            <button id="btn-sync-fetch" class="cmd-btn cmd-sm" title="Fetch active tasks from Azure DevOps">↓ Fetch ADO</button>
+            <button id="btn-sync-push" class="cmd-btn cmd-sm" title="Push offline tasks & time to ADO/7pace">↑ Push All</button>
+          </div>
+          <button id="btn-reconcile" class="cmd-btn cmd-subtle cmd-sm" title="Spawn due recurring task templates">↻ Reconcile Recurring</button>
+        </div>
+      </div>
+
+      <div class="sidebar-section sidebar-scopes">
+        <div class="sidebar-label">Scope &amp; Swimlanes</div>
+        <div id="sidebar-scope-list" class="scope-nav"></div>
+      </div>
+
+      <div class="sidebar-footer">
+        <div id="sidebar-telemetry" class="telemetry-grid"></div>
+        <button id="btn-refresh" class="cmd-btn cmd-subtle" title="Reload tasks from disk">↻ Reload Store</button>
+      </div>
+    </aside>
+
+    <!-- Main Command Workspace -->
+    <div class="main-column">
+      <header class="command-bar">
+        <div class="command-bar-left">
+          <h1 id="view-heading" class="view-heading">Agile Board</h1>
+          <span id="view-subtitle" class="view-subtitle"></span>
+        </div>
+        <div id="command-bar-controls" class="command-bar-controls">
+          <input id="search-input" type="search" placeholder="Search ID, ADO #, title, tags, swimlane..." aria-label="Search tasks">
+
+          <select id="filter-type" aria-label="Filter by work item type" class="control-select">
+            <option value="all">All Types</option>
+            <option value="Task">Task</option>
+            <option value="Story">Story</option>
+            <option value="Technical Story">Technical Story</option>
+            <option value="Bug">Bug</option>
+          </select>
+
+          <select id="filter-status" aria-label="Filter by status" class="control-select">
+            <option value="all">All Statuses</option>
+          </select>
+
+          <select id="filter-swimlane" aria-label="Filter by swimlane" class="control-select">
+            <option value="all">All Swimlanes</option>
+          </select>
+
+          <button id="btn-clear-filters" class="cmd-btn cmd-subtle hidden" title="Reset active filters">Clear</button>
+        </div>
+      </header>
+
+      <main class="stage">
+        <!-- Agile Board View -->
+        <section id="view-board" class="board-stage" aria-label="Agile Board">
+          <div id="kanban-columns" class="kanban-columns"></div>
+        </section>
+
+        <!-- Data Grid View -->
+        <section id="view-grid" class="grid-stage hidden" aria-label="Data Grid">
+          <div id="grid-scope-pills" class="grid-type-pills" role="tablist" aria-label="Filter task buckets"></div>
+          <div class="grid-scroll">
+            <table class="data-grid">
+              <thead>
+                <tr>
+                  <th data-sort="id">ID</th>
+                  <th data-sort="ado_id">ADO #</th>
+                  <th data-sort="ado_type">Type</th>
+                  <th data-sort="title">Title</th>
+                  <th data-sort="status">Status</th>
+                  <th data-sort="story_points">Pts</th>
+                  <th data-sort="swimlane">Swimlane</th>
+                  <th data-sort="total_seconds">Time</th>
+                  <th data-sort="recurrence">Recur</th>
+                  <th data-sort="updated_at">Updated</th>
+                </tr>
+              </thead>
+              <tbody id="grid-tbody"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- Time Summary & Standup View -->
+        <section id="view-reports" class="reports-stage hidden" aria-label="Time Summary and Standup">
+          <div id="reports-container" class="reports-container"></div>
+        </section>
+      </main>
+    </div>
+
+    <!-- Slide-over Item Editor Drawer -->
+    <aside id="editor-drawer" class="editor-drawer hidden" aria-label="Task Editor">
+      <div id="editor-content" class="editor-content"></div>
+    </aside>
+  </div>
+
+  <!-- Create / Confirm / Sync Modal -->
+  <div id="modal-backdrop" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2 id="modal-title"></h2>
+        <button id="modal-close" class="icon-btn" aria-label="Close modal">✕</button>
+      </div>
+      <div id="modal-body" class="modal-body"></div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
