@@ -328,7 +328,7 @@
     } else {
       renderReportsView();
     }
-    renderEditorDrawerVisibility();
+    renderEditorModalVisibility();
   }
 
   // --- Sidebar ---
@@ -545,8 +545,7 @@
                   return `
                     <article class="task-card${isSelected ? " selected" : ""}"
                              draggable="true"
-                             data-task-id="${escapeHTML(t.id)}"
-                             data-open-task="${escapeHTML(t.id)}"${aliasTitle}>
+                             data-task-id="${escapeHTML(t.id)}"${aliasTitle}>
                       <div class="card-top">
                         <div class="card-ids">
                           <span class="id-chip">${escapeHTML(t.id)}</span>
@@ -564,7 +563,10 @@
                         ${(t.tags || []).map((tag) => `<span class="meta-chip">#${escapeHTML(tag)}</span>`).join("")}
                       </div>
                       <div class="card-footer">
-                        <button type="button" class="cmd-btn cmd-subtle cmd-sm" data-quick-log="${escapeHTML(t.id)}">+ Time</button>
+                        <div class="card-footer-left">
+                          <button type="button" class="cmd-btn cmd-subtle cmd-sm" data-open-task="${escapeHTML(t.id)}">View</button>
+                          <button type="button" class="cmd-btn cmd-subtle cmd-sm" data-quick-log="${escapeHTML(t.id)}">+ Time</button>
+                        </div>
                         <select class="card-move-select" data-move-task="${escapeHTML(t.id)}" aria-label="Move ${escapeHTML(t.id)} to column">
                           ${moveOptions}
                         </select>
@@ -723,7 +725,7 @@
     const rows = getGridTasks();
     const tbody = document.getElementById("grid-tbody");
     if (rows.length === 0) {
-      tbody.innerHTML = `<tr class="grid-empty-row"><td colspan="10">No tasks match the current filters.</td></tr>`;
+      tbody.innerHTML = `<tr class="grid-empty-row"><td colspan="11">No tasks match the current filters.</td></tr>`;
       return;
     }
 
@@ -734,7 +736,7 @@
         if (t.parent_id) subParts.push(`parent: ${t.parent_id}`);
         if ((t.tags || []).length) subParts.push(t.tags.map((x) => `#${x}`).join(" "));
         return `
-          <tr class="${isSelected ? "selected" : ""}" data-open-task="${escapeHTML(t.id)}">
+          <tr class="${isSelected ? "selected" : ""}">
             <td><span class="id-chip">${escapeHTML(t.id)}</span></td>
             <td class="mono-cell">${t.ado_id != null ? `<span class="ado-chip">ADO-${t.ado_id}</span>` : "—"}</td>
             <td>${t.ado_type ? `<span class="${typeChipClass(t.ado_type)}">${escapeHTML(t.ado_type)}</span>` : `<span class="mono-cell">Task</span>`}</td>
@@ -748,6 +750,7 @@
             <td class="mono-cell">${formatHours(t.total_seconds)}${t.unsynced_seconds > 0 ? ` <span class="chip-unsynced">(*)</span>` : ""}</td>
             <td class="mono-cell">${t.recurrence ? escapeHTML(t.recurrence) : "—"}</td>
             <td class="mono-cell" title="${escapeHTML(formatDateFull(t.updated_at))}">${escapeHTML(formatDateShort(t.updated_at))}</td>
+            <td><button type="button" class="cmd-btn cmd-subtle cmd-sm" data-open-task="${escapeHTML(t.id)}">View</button></td>
           </tr>
         `;
       })
@@ -871,7 +874,9 @@
       state.editorTab = tab;
       state.editorError = "";
       state.editorDirty = false;
+      state.detail = null;
       renderAll();
+      renderEditorContent();
       await fetchTaskDetail(taskID, tab);
     });
   }
@@ -900,8 +905,8 @@
     }
   }
 
-  function renderEditorDrawerVisibility() {
-    document.getElementById("editor-drawer").classList.toggle("hidden", !state.editorOpen);
+  function renderEditorModalVisibility() {
+    document.getElementById("editor-modal")?.classList.toggle("hidden", !state.editorOpen);
   }
 
   function getActiveEditorFormSnapshot() {
@@ -922,7 +927,7 @@
   }
 
   function renderEditorContent() {
-    renderEditorDrawerVisibility();
+    renderEditorModalVisibility();
     const container = document.getElementById("editor-content");
     if (!state.editorOpen || !state.detail) {
       container.innerHTML = "";
@@ -1693,6 +1698,9 @@
   document.getElementById("modal-close").addEventListener("click", closeModal);
   document.getElementById("modal-backdrop").addEventListener("click", (e) => {
     if (e.target.id === "modal-backdrop") closeModal();
+  });
+  document.getElementById("editor-modal").addEventListener("click", (e) => {
+    if (e.target.id === "editor-modal") closeEditor();
   });
 
   document.addEventListener("keydown", (e) => {

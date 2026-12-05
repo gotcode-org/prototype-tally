@@ -115,6 +115,7 @@
                   <th data-sort="total_seconds">Time</th>
                   <th data-sort="recurrence">Recur</th>
                   <th data-sort="updated_at">Updated</th>
+                  <th>Actions</th>
                 </tr>
               </thead>
               <tbody id="grid-tbody"></tbody>
@@ -129,10 +130,13 @@
       </main>
     </div>
 
-    <!-- Slide-over Item Editor Drawer -->
-    <aside id="editor-drawer" class="editor-drawer hidden" aria-label="Task Editor">
+  </div>
+
+  <!-- Task View / Edit Modal -->
+  <div id="editor-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Task Editor">
+    <div class="modal-card editor-modal-card">
       <div id="editor-content" class="editor-content"></div>
-    </aside>
+    </div>
   </div>
 
   <!-- Create / Confirm / Sync Modal -->

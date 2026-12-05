@@ -132,7 +132,7 @@ func TestStaticAssetsAndSecurityHeaders(t *testing.T) {
 		}
 		if path == "/" {
 			body := rec.Body.String()
-			for _, m := range []string{"Agile Board", "Data Grid", "Summary", "editor-drawer"} {
+			for _, m := range []string{"Agile Board", "Data Grid", "Summary", "editor-modal"} {
 				if !strings.Contains(body, m) {
 					t.Errorf("GET / missing marker %q", m)
 				}
