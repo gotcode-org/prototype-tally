@@ -593,6 +593,77 @@ func TestAutoPushOnCreateAndBoardStatusMove(t *testing.T) {
 	}
 }
 
+func TestSyncPushAllStreamsProgress(t *testing.T) {
+	mockADO := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/_apis/wit/workitems/$"):
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":4242}`))
+		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/_apis/wit/workitems/4242"):
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"rev":1,"fields":{"System.State":"New","System.Tags":""}}`))
+		case r.Method == http.MethodPatch && strings.Contains(r.URL.Path, "/_apis/wit/workitems/4242"):
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":4242,"rev":2}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mockADO.Close()
+
+	t.Setenv("TALLY_ADO_PAT", "test-pat")
+	t.Setenv("TALLY_7PACE_TOKEN", "test-7pace")
+
+	baseDir := t.TempDir()
+	st, err := store.NewStore(baseDir)
+	if err != nil {
+		t.Fatalf("NewStore failed: %v", err)
+	}
+	app := core.NewApp(st)
+	cfg := &config.Config{}
+	cfg.ADO.Organization = mockADO.URL
+	cfg.ADO.DefaultProject = "TestProj"
+	cfg.ADO.DefaultArea = "TestProj\\Core"
+
+	srv, err := NewServer(Config{
+		App:        app,
+		DataDir:    baseDir,
+		ReportsDir: t.TempDir(),
+		ConfigLoader: func() (*config.Config, error) {
+			return cfg, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer failed: %v", err)
+	}
+
+	if _, err := app.AddTask("Streamed task", "Task", nil, "", "", ""); err != nil {
+		t.Fatalf("AddTask failed: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/api/sync/push/stream", nil)
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "application/x-ndjson" {
+		t.Errorf("Content-Type = %q; want application/x-ndjson", ct)
+	}
+
+	body := rec.Body.String()
+	if !strings.Contains(body, `"type":"log"`) {
+		t.Errorf("expected streamed log events, got: %s", body)
+	}
+	if !strings.Contains(body, "Syncing task") {
+		t.Errorf("expected sync progress message, got: %s", body)
+	}
+	if !strings.Contains(body, `"type":"done"`) {
+		t.Errorf("expected final done event, got: %s", body)
+	}
+}
+
 func TestServeGracefulShutdown(t *testing.T) {
 	srv, _, _, _ := setupTestServer(t)
 

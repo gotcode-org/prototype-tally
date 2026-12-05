@@ -60,6 +60,57 @@
     return data;
   }
 
+  async function apiStream(path, onLog) {
+    const res = await fetch(path, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Accept": "application/x-ndjson" },
+    });
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      throw new Error(data.error || `Request failed (${res.status})`);
+    }
+    if (!res.body) throw new Error("Streaming is not supported by this browser");
+
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    let doneEvent = null;
+
+    const handleLine = (line) => {
+      const trimmed = line.trim();
+      if (!trimmed) return;
+      let evt;
+      try {
+        evt = JSON.parse(trimmed);
+      } catch {
+        return;
+      }
+      if (evt.type === "log") {
+        onLog(evt.message || "");
+      } else if (evt.type === "done") {
+        doneEvent = evt;
+      } else if (evt.type === "error") {
+        throw new Error(evt.error || "Sync failed");
+      }
+    };
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let idx;
+      while ((idx = buffer.indexOf("\n")) >= 0) {
+        const line = buffer.slice(0, idx);
+        buffer = buffer.slice(idx + 1);
+        handleLine(line);
+      }
+    }
+    buffer += decoder.decode();
+    if (buffer.trim()) handleLine(buffer);
+    if (!doneEvent) throw new Error("Sync stream ended unexpectedly");
+    return doneEvent;
+  }
+
   function escapeHTML(str) {
     return String(str ?? "")
       .replaceAll("&", "&amp;")
@@ -1429,18 +1480,33 @@
   }
 
   async function runSyncAction(endpoint, title) {
-    openModal(title, `<p class="sidecar-note">Running ${escapeHTML(title)}...</p>`);
+    const logs = [];
+    openModal(
+      title,
+      `<p class="sidecar-note">Running ${escapeHTML(title)}...</p>
+       <div class="sync-log-box" id="sync-live-log"></div>
+       <div class="modal-actions"><button type="button" class="cmd-btn" id="sync-ok" disabled>Running...</button></div>`
+    );
+    const logBox = document.getElementById("sync-live-log");
+    const appendLog = (msg) => {
+      if (!msg) return;
+      logs.push(msg);
+      if (logBox) {
+        logBox.textContent = logs.join("\n");
+        logBox.scrollTop = logBox.scrollHeight;
+      }
+    };
     try {
-      const res = await api(endpoint, { method: "POST" });
+      const res = await apiStream(`${endpoint}/stream`, appendLog);
       await loadBoard(true);
       const conflicts = res.conflicts || [];
       if (conflicts.length > 0) {
-        showConflictModal(conflicts, res.logs || []);
+        showConflictModal(conflicts, logs);
         return;
       }
       openModal(
         `${title} Complete`,
-        `<div class="sync-log-box">${escapeHTML((res.logs || []).join("\n") || "Sync completed successfully.")}</div>
+        `<div class="sync-log-box">${escapeHTML(logs.join("\n") || "Sync completed successfully.")}</div>
          <div class="modal-actions"><button type="button" class="cmd-btn cmd-primary" id="sync-ok">Done</button></div>`
       );
       document.getElementById("sync-ok").addEventListener("click", closeModal);

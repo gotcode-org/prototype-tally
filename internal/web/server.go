@@ -195,8 +195,11 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 
 	// ADO / 7pace Sync
 	mux.HandleFunc("POST /api/sync/fetch", s.handleSyncFetch)
+	mux.HandleFunc("POST /api/sync/fetch/stream", s.handleSyncFetchStream)
 	mux.HandleFunc("POST /api/sync/push", s.handleSyncPushAll)
+	mux.HandleFunc("POST /api/sync/push/stream", s.handleSyncPushAllStream)
 	mux.HandleFunc("POST /api/sync/push/{id}", s.handleSyncPushSingle)
+	mux.HandleFunc("POST /api/sync/push/{id}/stream", s.handleSyncPushSingleStream)
 	mux.HandleFunc("POST /api/sync/resolve", s.handleResolveConflict)
 
 	// Embedded static UI
@@ -1410,6 +1413,93 @@ func collectLogs(fn func(logCh chan<- string)) []string {
 	return logs
 }
 
+type syncStreamEvent struct {
+	Type      string    `json:"type"`
+	Message   string    `json:"message,omitempty"`
+	Error     string    `json:"error,omitempty"`
+	Conflicts []taskDTO `json:"conflicts,omitempty"`
+}
+
+func tasksToDTOs(tasks []*core.Task, cfg *config.Config) []taskDTO {
+	out := make([]taskDTO, 0, len(tasks))
+	for _, t := range tasks {
+		out = append(out, toTaskDTO(t, cfg))
+	}
+	return out
+}
+
+// streamSyncEvents runs a sync operation and streams its log messages to the
+// client as newline-delimited JSON, followed by a final done/error event.
+func streamSyncEvents(w http.ResponseWriter, r *http.Request, run func(logCh chan<- string) ([]taskDTO, error)) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeError(w, http.StatusInternalServerError, "streaming is not supported")
+		return
+	}
+	w.Header().Set("Content-Type", "application/x-ndjson")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+	flusher.Flush()
+
+	ch := make(chan string, 256)
+	type syncResult struct {
+		conflicts []taskDTO
+		err       error
+	}
+	doneCh := make(chan syncResult, 1)
+	go func() {
+		conflicts, err := run(ch)
+		close(ch)
+		doneCh <- syncResult{conflicts: conflicts, err: err}
+	}()
+
+	enc := json.NewEncoder(w)
+	writeEvent := func(ev syncStreamEvent) bool {
+		extendWriteDeadline(w, syncWriteTimeout)
+		if err := enc.Encode(ev); err != nil {
+			return false
+		}
+		flusher.Flush()
+		return true
+	}
+
+	ctxDone := r.Context().Done()
+	clientGone := false
+	for {
+		select {
+		case <-ctxDone:
+			// Keep draining the log channel so the sync goroutine can finish
+			// and release its lock even after the client disconnects.
+			ctxDone = nil
+			clientGone = true
+		case msg, ok := <-ch:
+			if !ok {
+				res := <-doneCh
+				if clientGone {
+					return
+				}
+				if res.err != nil {
+					writeEvent(syncStreamEvent{Type: "error", Error: res.err.Error()})
+					return
+				}
+				writeEvent(syncStreamEvent{Type: "done", Conflicts: res.conflicts})
+				return
+			}
+			if clientGone {
+				continue
+			}
+			msg = strings.TrimSpace(msg)
+			if msg == "" {
+				continue
+			}
+			if !writeEvent(syncStreamEvent{Type: "log", Message: msg}) {
+				clientGone = true
+			}
+		}
+	}
+}
+
 func (s *Server) handleSyncFetch(w http.ResponseWriter, r *http.Request) {
 	extendWriteDeadline(w, syncWriteTimeout)
 	cfg := s.safeLoadConfig()
@@ -1498,6 +1588,77 @@ func (s *Server) handleSyncPushSingle(w http.ResponseWriter, r *http.Request) {
 		cDTOs = append(cDTOs, toTaskDTO(c, cfg))
 	}
 	writeJSON(w, http.StatusOK, syncResponse{Logs: logs, Conflicts: cDTOs})
+}
+
+func (s *Server) handleSyncFetchStream(w http.ResponseWriter, r *http.Request) {
+	extendWriteDeadline(w, syncWriteTimeout)
+	cfg := s.safeLoadConfig()
+	adoPat, spToken, err := syncCredentials(cfg)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	streamSyncEvents(w, r, func(ch chan<- string) ([]taskDTO, error) {
+		conflicts, err := s.app.Fetch(cfg, adoPat, spToken, nil, ch)
+		if err != nil {
+			return nil, err
+		}
+		_ = s.app.ReconcileRecurringTasks()
+		_ = s.app.Store.CommitChanges("tally fetch: Synced all active tasks with ADO")
+		return tasksToDTOs(conflicts, cfg), nil
+	})
+}
+
+func (s *Server) handleSyncPushAllStream(w http.ResponseWriter, r *http.Request) {
+	extendWriteDeadline(w, syncWriteTimeout)
+	cfg := s.safeLoadConfig()
+	adoPat, spToken, err := syncCredentials(cfg)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	streamSyncEvents(w, r, func(ch chan<- string) ([]taskDTO, error) {
+		if err := s.app.Sync(cfg, adoPat, spToken, ch); err != nil {
+			return nil, err
+		}
+		_ = s.app.Store.CommitChanges("tally push: Pushed offline changes to ADO and 7pace")
+		return nil, nil
+	})
+}
+
+func (s *Server) handleSyncPushSingleStream(w http.ResponseWriter, r *http.Request) {
+	extendWriteDeadline(w, syncWriteTimeout)
+	id := r.PathValue("id")
+	if !isValidTaskID(id) {
+		writeError(w, http.StatusBadRequest, "invalid task ID")
+		return
+	}
+	cfg := s.safeLoadConfig()
+	adoPat, spToken, err := syncCredentials(cfg)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	streamSyncEvents(w, r, func(ch chan<- string) ([]taskDTO, error) {
+		conflicts, err := s.app.SyncSingle(cfg, adoPat, spToken, id, ch)
+		if err != nil {
+			return nil, err
+		}
+		_ = s.app.Store.CommitChanges(fmt.Sprintf("tally push: Pushed task %s to ADO", id))
+		return tasksToDTOs(conflicts, cfg), nil
+	})
 }
 
 type resolveConflictRequest struct {
