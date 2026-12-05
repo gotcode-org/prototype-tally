@@ -437,7 +437,7 @@
 
   function renderAgileBoard() {
     const columns = getBoardColumns().map((c) => ({ ...c }));
-    const moveChoices = columns;
+    const moveChoices = getAvailableStatuses();
     const tasks = getBoardTasks();
     const primaryArchiveCol = columns.find((c) => c.is_archive);
     const limitClosedTo48h = state.filters.scope !== "archive";

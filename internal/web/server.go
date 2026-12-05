@@ -403,9 +403,9 @@ func resolveCanonicalForDisplay(display string, cfg *config.Config, usedRaw map[
 	return display
 }
 
-// buildBoardColumns follows the same state aliasing & ordering rules as internal/ui/app.go,
-// emitting only statuses actually used by tasks (falling back to configured states only when
-// the store has no non-template tasks).
+// buildBoardColumns follows the same state aliasing & ordering rules as internal/ui/app.go.
+// The core ADO flow (New -> Backlog -> Ready -> Active -> Verify -> Closed) is always
+// rendered, with any other used/configured states slotted in around it.
 func buildBoardColumns(tasks []*core.Task, cfg *config.Config) ([]boardColumnDTO, []boardColumnDTO) {
 	dashOrder := []string{"New", "Active", "In Progress", "Backlog"}
 	if cfg != nil && len(cfg.UI.DashboardStates) > 0 {
@@ -413,16 +413,13 @@ func buildBoardColumns(tasks []*core.Task, cfg *config.Config) ([]boardColumnDTO
 	}
 	archStates := archiveStatesList(cfg)
 
-	usedActive := make(map[string]string)  // lower(display) -> display
-	usedArchive := make(map[string]string) // lower(display) -> display
-	usedRaw := make(map[string]string)     // lower(display) -> sample raw status
-	nonTemplateCount := 0
+	usedActive := make(map[string]string) // lower(display) -> display
+	usedRaw := make(map[string]string)    // lower(display) -> sample raw status
 
 	for _, t := range tasks {
 		if strings.HasPrefix(t.ID, "recur-") {
 			continue
 		}
-		nonTemplateCount++
 		raw := strings.TrimSpace(string(t.Status))
 		if raw == "" {
 			raw = string(core.StateNew)
@@ -432,11 +429,7 @@ func buildBoardColumns(tasks []*core.Task, cfg *config.Config) ([]boardColumnDTO
 		if _, exists := usedRaw[key]; !exists {
 			usedRaw[key] = raw
 		}
-		if isArchiveStatus(raw, cfg) {
-			if _, exists := usedArchive[key]; !exists {
-				usedArchive[key] = disp
-			}
-		} else {
+		if !isArchiveStatus(raw, cfg) {
 			if _, exists := usedActive[key]; !exists {
 				usedActive[key] = disp
 			}
@@ -458,104 +451,71 @@ func buildBoardColumns(tasks []*core.Task, cfg *config.Config) ([]boardColumnDTO
 		})
 	}
 
-	if nonTemplateCount == 0 {
-		// Empty store fallback: configured dashboard states (or New/Ready/Active) + primary archive.
-		if cfg != nil && len(cfg.UI.DashboardStates) > 0 {
-			for _, st := range cfg.UI.DashboardStates {
-				// Normalize canonical names (e.g. "Ready for Development") to their
-				// display alias so we never emit both a "Ready" and a "Ready for
-				// Development" column.
-				addCol(resolveDisplayStatus(st, cfg), false)
+	// Core flow columns are always rendered, even when empty, so the board
+	// exposes the same stable transition path as the TUI/Shell.
+	boardFlowOrder := []string{"New", "Backlog", "Ready", "Active", "In Progress", "Blocked", "Verify"}
+	requiredFlow := map[string]bool{
+		"new":     true,
+		"backlog": true,
+		"ready":   true,
+		"active":  true,
+		"verify":  true,
+	}
+	remainingActive := make(map[string]string, len(usedActive)+len(boardFlowOrder))
+	for k, v := range usedActive {
+		remainingActive[k] = v
+	}
+	for _, st := range boardFlowOrder {
+		k := strings.ToLower(st)
+		if requiredFlow[k] {
+			if _, ok := remainingActive[k]; !ok {
+				remainingActive[k] = resolveDisplayStatus(st, cfg)
 			}
-		} else {
-			addCol("New", false)
-			addCol("Ready", false)
-			addCol("Active", false)
 		}
-		if !seenCols["ready"] {
-			addCol("Ready", false)
+	}
+	// 1. Core and used states in left-to-right Kanban flow order.
+	for _, st := range boardFlowOrder {
+		k := strings.ToLower(st)
+		if disp, ok := remainingActive[k]; ok {
+			addCol(disp, false)
+			delete(remainingActive, k)
 		}
-		primaryArch := "Closed"
+	}
+	// 2. Any other used statuses from configured DashboardStates in configured order.
+	for _, st := range dashOrder {
+		k := strings.ToLower(resolveDisplayStatus(st, cfg))
+		if disp, ok := remainingActive[k]; ok {
+			addCol(disp, false)
+			delete(remainingActive, k)
+		}
+	}
+	// 3. Any remaining dynamically discovered used active statuses alphabetically.
+	extraKeys := make([]string, 0, len(remainingActive))
+	for k := range remainingActive {
+		extraKeys = append(extraKeys, k)
+	}
+	sort.Strings(extraKeys)
+	for _, k := range extraKeys {
+		addCol(remainingActive[k], false)
+	}
+	// 4. Always render a single archive column (prefer Closed) so the archive
+	// destination is available even when no tasks are archived yet.
+	primaryArch := "Closed"
+	if len(archStates) > 0 {
+		primaryArch = archStates[0]
 		for _, a := range archStates {
 			if strings.EqualFold(a, "Closed") {
 				primaryArch = a
 				break
 			}
 		}
-		if primaryArch == "Closed" && len(archStates) > 0 && !strings.EqualFold(archStates[0], "Closed") {
-			// Keep Closed if present in archStates, otherwise use first configured archive state.
-			foundClosed := false
-			for _, a := range archStates {
-				if strings.EqualFold(a, "Closed") {
-					foundClosed = true
-					break
-				}
-			}
-			if !foundClosed {
-				primaryArch = archStates[0]
-			}
-		}
-		addCol(primaryArch, true)
-	} else {
-		// 1. Add used active statuses in left-to-right Kanban flow order:
-		//    New / Backlog -> Ready -> Active -> In Progress -> Blocked -> Verify
-		//    Always include "Ready" (Ready for Development) so tasks can transition New -> Ready -> Active in ADO.
-		boardFlowOrder := []string{"New", "Backlog", "Ready", "Active", "In Progress", "Blocked", "Verify"}
-		remainingActive := make(map[string]string, len(usedActive)+1)
-		for k, v := range usedActive {
-			remainingActive[k] = v
-		}
-		if _, hasReady := remainingActive["ready"]; !hasReady {
-			remainingActive["ready"] = "Ready"
-		}
-		for _, st := range boardFlowOrder {
-			k := strings.ToLower(st)
-			if disp, ok := remainingActive[k]; ok {
-				addCol(disp, false)
-				delete(remainingActive, k)
-			}
-		}
-		// 2. Any other used statuses from configured DashboardStates in configured order.
-		for _, st := range dashOrder {
-			k := strings.ToLower(st)
-			if disp, ok := remainingActive[k]; ok {
-				addCol(disp, false)
-				delete(remainingActive, k)
-			}
-		}
-		// 3. Any remaining dynamically discovered used active statuses alphabetically.
-		extraKeys := make([]string, 0, len(remainingActive))
-		for k := range remainingActive {
-			extraKeys = append(extraKeys, k)
-		}
-		sort.Strings(extraKeys)
-		for _, k := range extraKeys {
-			addCol(remainingActive[k], false)
-		}
-		// 4. Add primary used archive status (Closed) rightmost.
-		if len(usedArchive) > 0 {
-			chosenArch := ""
-			for _, a := range archStates {
-				if _, ok := usedArchive[strings.ToLower(a)]; ok {
-					chosenArch = a
-					break
-				}
-			}
-			if chosenArch == "" {
-				archKeys := make([]string, 0, len(usedArchive))
-				for k := range usedArchive {
-					archKeys = append(archKeys, k)
-				}
-				sort.Strings(archKeys)
-				chosenArch = usedArchive[archKeys[0]]
-			}
-			addCol(chosenArch, true)
-		}
 	}
+	addCol(resolveDisplayStatus(primaryArch, cfg), true)
 
-	// Build available_statuses for dropdowns: all board columns + configured dashboard/archive states
-	// (so users can transition a card into a configured state even when it currently has 0 tasks).
-	avail := make([]boardColumnDTO, 0, len(cols)+len(dashOrder)+1)
+	// Build available_statuses for dropdowns: all board columns plus every
+	// configured dashboard/archive state, so a card can be moved into any
+	// configured status even when that status has no column or tasks.
+	avail := make([]boardColumnDTO, 0, len(cols)+len(dashOrder)+len(archStates))
 	seenAvail := make(map[string]bool)
 	addAvail := func(c boardColumnDTO) {
 		k := strings.ToLower(c.Display)
@@ -568,34 +528,19 @@ func buildBoardColumns(tasks []*core.Task, cfg *config.Config) ([]boardColumnDTO
 	for _, c := range cols {
 		addAvail(c)
 	}
-	if cfg != nil && len(cfg.UI.DashboardStates) > 0 {
-		for _, st := range cfg.UI.DashboardStates {
-			addAvail(boardColumnDTO{
-				Display:         st,
-				CanonicalStatus: resolveCanonicalForDisplay(st, cfg, usedRaw),
-				IsArchive:       false,
-			})
-		}
-	}
-	// Ensure at least one archive/closed option is available in dropdowns.
-	hasArchiveAvail := false
-	for _, a := range avail {
-		if a.IsArchive {
-			hasArchiveAvail = true
-			break
-		}
-	}
-	if !hasArchiveAvail && len(archStates) > 0 {
-		chosen := archStates[0]
-		for _, a := range archStates {
-			if strings.EqualFold(a, "Closed") {
-				chosen = a
-				break
-			}
-		}
+	for _, st := range dashOrder {
+		disp := resolveDisplayStatus(st, cfg)
 		addAvail(boardColumnDTO{
-			Display:         chosen,
-			CanonicalStatus: resolveCanonicalForDisplay(chosen, cfg, usedRaw),
+			Display:         disp,
+			CanonicalStatus: resolveCanonicalForDisplay(disp, cfg, usedRaw),
+			IsArchive:       isArchiveStatus(st, cfg),
+		})
+	}
+	for _, a := range archStates {
+		disp := resolveDisplayStatus(a, cfg)
+		addAvail(boardColumnDTO{
+			Display:         disp,
+			CanonicalStatus: resolveCanonicalForDisplay(disp, cfg, usedRaw),
 			IsArchive:       true,
 		})
 	}

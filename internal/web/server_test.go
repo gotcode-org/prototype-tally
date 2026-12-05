@@ -332,7 +332,7 @@ func TestFullTaskLifecycleAndFieldPreservation(t *testing.T) {
 	_ = filepath.Clean(reportsDir)
 }
 
-func TestBoardColumnsOnlyUsedAndStateAliases(t *testing.T) {
+func TestBoardColumnsCoreFlowAndStateAliases(t *testing.T) {
 	baseDir := t.TempDir()
 	st, err := store.NewStore(baseDir)
 	if err != nil {
@@ -388,9 +388,9 @@ func TestBoardColumnsOnlyUsedAndStateAliases(t *testing.T) {
 		t.Fatalf("unmarshal board: %v", err)
 	}
 
-	// Board columns must follow left-to-right Kanban flow order with Ready always available:
-	// New -> Ready -> Active -> Blocked -> Verify -> Closed
-	wantCols := []string{"New", "Ready", "Active", "Blocked", "Verify", "Closed"}
+	// Core flow columns are always available, with used extras ordered in between:
+	// New -> Backlog -> Ready -> Active -> Blocked -> Verify -> Closed
+	wantCols := []string{"New", "Backlog", "Ready", "Active", "Blocked", "Verify", "Closed"}
 	if len(board.BoardColumns) != len(wantCols) {
 		t.Fatalf("expected %d board columns %v, got %+v", len(wantCols), wantCols, board.BoardColumns)
 	}
@@ -399,11 +399,22 @@ func TestBoardColumnsOnlyUsedAndStateAliases(t *testing.T) {
 			t.Errorf("col[%d] display = %q; want %q", i, board.BoardColumns[i].Display, want)
 		}
 	}
-	if board.BoardColumns[1].CanonicalStatus != "Ready for Development" {
-		t.Errorf("Ready column canonical_status = %q; want %q", board.BoardColumns[1].CanonicalStatus, "Ready for Development")
+	if board.BoardColumns[2].CanonicalStatus != "Ready for Development" {
+		t.Errorf("Ready column canonical_status = %q; want %q", board.BoardColumns[2].CanonicalStatus, "Ready for Development")
 	}
-	if board.BoardColumns[4].CanonicalStatus != "Development Complete" {
-		t.Errorf("Verify column canonical_status = %q; want %q", board.BoardColumns[4].CanonicalStatus, "Development Complete")
+	if board.BoardColumns[5].CanonicalStatus != "Development Complete" {
+		t.Errorf("Verify column canonical_status = %q; want %q", board.BoardColumns[5].CanonicalStatus, "Development Complete")
+	}
+
+	// Every core and configured status must also be selectable in the move dropdown.
+	availSet := make(map[string]bool)
+	for _, c := range board.AvailableStatuses {
+		availSet[c.Display] = true
+	}
+	for _, want := range []string{"New", "Backlog", "Ready", "Active", "Verify", "Closed", "UnusedState"} {
+		if !availSet[want] {
+			t.Errorf("available_statuses missing %q: %+v", want, board.AvailableStatuses)
+		}
 	}
 
 	// Verify task with raw status "Development Complete" gets DisplayStatus == "Verify"
@@ -421,7 +432,7 @@ func TestBoardColumnsOnlyUsedAndStateAliases(t *testing.T) {
 	}
 }
 
-func TestEmptyBoardAlwaysExposesReadyColumn(t *testing.T) {
+func TestEmptyBoardExposesCoreFlowColumns(t *testing.T) {
 	baseDir := t.TempDir()
 	st, err := store.NewStore(baseDir)
 	if err != nil {
@@ -453,6 +464,17 @@ func TestEmptyBoardAlwaysExposesReadyColumn(t *testing.T) {
 	var board boardResponse
 	if err := json.Unmarshal(rec.Body.Bytes(), &board); err != nil {
 		t.Fatalf("unmarshal board: %v", err)
+	}
+
+	// The full core flow must be visible even with an empty store.
+	wantCols := []string{"New", "Backlog", "Ready", "Active", "Verify", "Closed"}
+	if len(board.BoardColumns) != len(wantCols) {
+		t.Fatalf("expected %d board columns %v, got %+v", len(wantCols), wantCols, board.BoardColumns)
+	}
+	for i, want := range wantCols {
+		if board.BoardColumns[i].Display != want {
+			t.Errorf("col[%d] display = %q; want %q", i, board.BoardColumns[i].Display, want)
+		}
 	}
 
 	readyCols := 0
