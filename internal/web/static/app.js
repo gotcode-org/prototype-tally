@@ -1369,120 +1369,6 @@
     document.getElementById("modal-body").innerHTML = "";
   }
 
-  function openCreateTaskModal() {
-    const statusOptions = getAvailableStatuses();
-    const swimlanes = getAllSwimlanes();
-    const defaultLane = state.filters.swimlane !== "all" ? state.filters.swimlane : (state.board.config.default_swimlane || "");
-    const parents = state.board.tasks.filter((t) => !t.is_template);
-
-    openModal(
-      "Create Task",
-      `<div id="modal-error"></div>
-      <form id="form-create-task" class="form-stack" novalidate>
-        <div class="field">
-          <label>Title *</label>
-          <input type="text" name="title" required placeholder="Upgrade Redis Cluster">
-        </div>
-        <div class="form-row-3">
-          <div class="field">
-            <label>Status</label>
-            <select name="status">${statusOptions.map((opt) => `<option value="${escapeHTML(opt.canonical_status)}"${opt.display.toLowerCase() === "new" ? " selected" : ""}>${escapeHTML(statusOptionLabel(opt))}</option>`).join("")}</select>
-          </div>
-          <div class="field">
-            <label>ADO Type</label>
-            <select name="ado_type">
-              ${ADO_TYPES.map((tp) => `<option value="${escapeHTML(tp)}">${escapeHTML(tp)}</option>`).join("")}
-            </select>
-          </div>
-          <div class="field">
-            <label>Story Points</label>
-            <input class="mono-input" type="number" step="0.5" min="0" name="story_points" placeholder="auto for Story">
-          </div>
-        </div>
-        <div class="form-row">
-          <div class="field">
-            <label>Swimlane</label>
-            <select name="swimlane">
-              <option value="">(None)</option>
-              ${swimlanes.map((l) => `<option value="${escapeHTML(l)}"${l === defaultLane ? " selected" : ""}>${escapeHTML(l)}</option>`).join("")}
-            </select>
-          </div>
-          <div class="field">
-            <label>Recurrence</label>
-            <select name="recurrence">
-              ${RECURRENCES.map((r) => `<option value="${escapeHTML(r)}">${r || "(None)"}</option>`).join("")}
-            </select>
-          </div>
-        </div>
-        <div class="field">
-          <label>Parent Task / Story</label>
-          <select name="parent_id">
-            <option value="">(None)</option>
-            ${parents.map((p) => `<option value="${escapeHTML(p.id)}">${escapeHTML(p.id)} — ${escapeHTML(p.title)}</option>`).join("")}
-          </select>
-        </div>
-        <div class="field">
-          <label>Tags (comma-separated)</label>
-          <input class="mono-input" type="text" name="tags" placeholder="backend, urgent">
-        </div>
-        <div class="field">
-          <label>Markdown Body (optional)</label>
-          <textarea name="body" class="md-editor" placeholder="# Description&#10;...&#10;&#10;# Acceptance Criteria&#10;- ..."></textarea>
-        </div>
-        <div class="modal-actions">
-          <button type="button" class="cmd-btn" id="modal-cancel">Cancel</button>
-          <button type="submit" class="cmd-btn cmd-primary">Create Task</button>
-        </div>
-      </form>`
-    );
-
-    document.getElementById("modal-cancel").addEventListener("click", closeModal);
-    document.getElementById("form-create-task").addEventListener("submit", async (e) => {
-      e.preventDefault();
-      const fd = new FormData(e.target);
-      const title = String(fd.get("title") || "").trim();
-      if (!title) {
-        document.getElementById("modal-error").innerHTML = `<div class="editor-error-banner">Title is required.</div>`;
-        return;
-      }
-      const tags = String(fd.get("tags") || "")
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean);
-      const payload = {
-        title,
-        status: fd.get("status"),
-        ado_type: fd.get("ado_type"),
-        swimlane: fd.get("swimlane"),
-        recurrence: fd.get("recurrence"),
-        parent_id: fd.get("parent_id"),
-        tags,
-        body: fd.get("body"),
-      };
-      const rawPts = String(fd.get("story_points") || "").trim();
-      if (rawPts !== "") {
-        const parsed = Number(rawPts);
-        if (Number.isNaN(parsed) || parsed < 0) {
-          document.getElementById("modal-error").innerHTML = `<div class="editor-error-banner">Story points must be a non-negative number.</div>`;
-          return;
-        }
-        payload.story_points = parsed;
-      }
-
-      try {
-        const created = await api("/api/tasks", {
-          method: "POST",
-          body: JSON.stringify(payload),
-        });
-        closeModal();
-        await loadBoard(false);
-        handleAutoSyncFeedback(`Created task ${created.id}`, created);
-      } catch (err) {
-        document.getElementById("modal-error").innerHTML = `<div class="editor-error-banner">${escapeHTML(err.message)}</div>`;
-      }
-    });
-  }
-
   async function runSyncAction(endpoint, title) {
     const logs = [];
     openModal(
@@ -1680,7 +1566,6 @@
     renderAll();
   });
 
-  document.getElementById("btn-new-task").addEventListener("click", () => guardUnsavedChanges(openCreateTaskModal));
   document.getElementById("btn-refresh").addEventListener("click", () => loadBoard(true));
   document.getElementById("btn-sync-fetch").addEventListener("click", () => runSyncAction("/api/sync/fetch", "ADO Fetch"));
   document.getElementById("btn-sync-push").addEventListener("click", () => runSyncAction("/api/sync/push", "ADO & 7pace Push"));

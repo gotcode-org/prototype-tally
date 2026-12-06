@@ -202,6 +202,9 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/sync/push/{id}/stream", s.handleSyncPushSingleStream)
 	mux.HandleFunc("POST /api/sync/resolve", s.handleResolveConflict)
 
+	// Server-rendered forms (less-JS demo)
+	s.registerServerFormRoutes(mux)
+
 	// Embedded static UI
 	subFS, err := fs.Sub(staticFS, "static")
 	if err != nil {
@@ -913,64 +916,12 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid JSON: %v", err))
 		return
 	}
-	req.Title = strings.TrimSpace(req.Title)
-	if req.Title == "" {
-		writeError(w, http.StatusBadRequest, "title is required")
-		return
-	}
-	if req.StoryPoints != nil && *req.StoryPoints < 0 {
-		writeError(w, http.StatusBadRequest, "story_points must be non-negative")
-		return
-	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	tags := cleanStringSlice(req.Tags)
-	task, err := s.app.AddTask(
-		req.Title,
-		strings.TrimSpace(req.ADOType),
-		tags,
-		strings.TrimSpace(req.Recurrence),
-		strings.TrimSpace(req.ParentID),
-		strings.TrimSpace(req.Swimlane),
-	)
+	dto, status, err := s.createTaskFromRequest(req)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		writeError(w, status, err.Error())
 		return
 	}
-
-	needsSave := false
-	if st := strings.TrimSpace(req.Status); st != "" && st != string(task.Status) {
-		task.Status = core.TaskState(st)
-		needsSave = true
-	}
-	if req.StoryPoints != nil {
-		pts := *req.StoryPoints
-		task.StoryPoints = &pts
-		needsSave = true
-	}
-	if strings.TrimSpace(req.Body) != "" {
-		task.Body = req.Body
-		needsSave = true
-	}
-	if needsSave {
-		task.UpdatedAt = time.Now()
-		if err := s.app.Store.Save(task); err != nil {
-			writeError(w, http.StatusInternalServerError, err.Error())
-			return
-		}
-		_ = s.app.Store.CommitChanges(fmt.Sprintf("tally web: Updated initial fields for %s", task.ID))
-	}
-
-	cfg := s.safeLoadConfig()
-	autoSync := s.tryAutoPush(cfg, task.ID)
-	if reloaded, err := s.app.Store.Load(task.ID); err == nil {
-		task = reloaded
-	}
-	dto := toTaskDTO(task, cfg)
-	dto.AutoSync = autoSync
-	writeJSON(w, http.StatusCreated, dto)
+	writeJSON(w, status, dto)
 }
 
 type gitCommitDTO struct {
